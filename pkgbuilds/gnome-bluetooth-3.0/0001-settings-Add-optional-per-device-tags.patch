@@ -1,0 +1,482 @@
+From 085874e80c6e6930d8d5ed0195cf107222e49bd5 Mon Sep 17 00:00:00 2001
+From: OsakiTsukiko <osakitsukiko.mail@gmail.com>
+Date: Sun, 20 Dec 2026 22:34:34 +0200
+Subject: [PATCH] settings: Add optional per-device tags
+
+Allow the user to give a paired device an optional colored text tag.
+The tag is enabled and edited from the device properties dialog, and
+is shown as a rounded badge before the device name in the device list.
+The badge text is black or white, whichever contrasts best with the
+chosen color.
+
+Tags are stored per device address in
+$XDG_CONFIG_HOME/gnome-bluetooth/tags.ini.
+---
+ lib/bluetooth-settings-row.c    |  55 +++++++++++
+ lib/bluetooth-settings-row.ui   |   8 ++
+ lib/bluetooth-settings-widget.c |  39 ++++++++
+ lib/bluetooth-tags.c            | 159 ++++++++++++++++++++++++++++++++
+ lib/bluetooth-tags.h            |  30 ++++++
+ lib/meson.build                 |   1 +
+ lib/settings.ui                 |  34 +++++++
+ 7 files changed, 326 insertions(+)
+ create mode 100644 lib/bluetooth-tags.c
+ create mode 100644 lib/bluetooth-tags.h
+
+diff --git a/lib/bluetooth-settings-row.c b/lib/bluetooth-settings-row.c
+index 86ddc45..20d3d6b 100644
+--- a/lib/bluetooth-settings-row.c
++++ b/lib/bluetooth-settings-row.c
+@@ -28,6 +28,7 @@
+ #include "bluetooth-settings-row.h"
+ #include "bluetooth-enums.h"
+ #include "bluetooth-utils.h"
++#include "bluetooth-tags.h"
+ #include "gnome-bluetooth-enum-types.h"
+ 
+ struct _BluetoothSettingsRow {
+@@ -36,6 +37,8 @@ struct _BluetoothSettingsRow {
+ 	/* Widget */
+ 	GtkWidget *status;
+ 	GtkWidget *spinner;
++	GtkWidget *tag;
++	GtkCssProvider *tag_provider;
+ 
+ 	/* Properties */
+ 	GDBusProxy *proxy;
+@@ -92,11 +95,60 @@ label_might_change (BluetoothSettingsRow *self)
+ 	}
+ }
+ 
++static void
++update_tag (BluetoothSettingsRow *self)
++{
++	BluetoothTags *tags = bluetooth_tags_get_default ();
++	g_autofree char *text = NULL;
++	g_autofree char *css = NULL;
++	g_autofree char *bg_str = NULL;
++	g_autofree char *fg_str = NULL;
++	gboolean enabled;
++	GdkRGBA bg, fg;
++
++	if (self->bdaddr == NULL ||
++	    !bluetooth_tags_lookup (tags, self->bdaddr, &enabled, &text, &bg) ||
++	    !enabled || text == NULL || *text == '\0') {
++		gtk_widget_set_visible (self->tag, FALSE);
++		return;
++	}
++
++	bluetooth_tags_get_foreground (&bg, &fg);
++	bg_str = gdk_rgba_to_string (&bg);
++	fg_str = gdk_rgba_to_string (&fg);
++	css = g_strdup_printf ("label { background-color: %s; color: %s; "
++			       "border-radius: 6px; padding: 2px 8px; "
++			       "font-weight: bold; font-size: smaller; }",
++			       bg_str, fg_str);
++	gtk_css_provider_load_from_string (self->tag_provider, css);
++
++	gtk_label_set_text (GTK_LABEL (self->tag), text);
++	gtk_widget_set_visible (self->tag, TRUE);
++}
++
++static void
++tags_changed_cb (BluetoothTags        *tags,
++		 const char           *bdaddr,
++		 BluetoothSettingsRow *self)
++{
++	if (self->bdaddr != NULL && g_strcmp0 (bdaddr, self->bdaddr) == 0)
++		update_tag (self);
++}
++
+ static void
+ bluetooth_settings_row_init (BluetoothSettingsRow *self)
+ {
+ 	gtk_widget_init_template (GTK_WIDGET (self));
+ 
++	self->tag_provider = gtk_css_provider_new ();
++	G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++	gtk_style_context_add_provider (gtk_widget_get_style_context (self->tag),
++					GTK_STYLE_PROVIDER (self->tag_provider),
++					GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	G_GNUC_END_IGNORE_DEPRECATIONS
++	g_signal_connect_object (bluetooth_tags_get_default (), "changed",
++				 G_CALLBACK (tags_changed_cb), self, 0);
++
+ 	self->time_created = g_get_monotonic_time();
+ 
+ 	label_might_change (self);
+@@ -107,6 +159,7 @@ bluetooth_settings_row_finalize (GObject *object)
+ {
+ 	BluetoothSettingsRow *self = BLUETOOTH_SETTINGS_ROW (object);
+ 
++	g_clear_object (&self->tag_provider);
+ 	g_clear_object (&self->proxy);
+ 	g_clear_object (&self->device);
+ 	g_clear_pointer (&self->name, g_free);
+@@ -229,6 +282,7 @@ bluetooth_settings_row_set_property (GObject        *object,
+ 	case PROP_ADDRESS:
+ 		g_free (self->bdaddr);
+ 		self->bdaddr = g_value_dup_string (value);
++		update_tag (self);
+ 		break;
+ 	case PROP_PAIRING:
+ 		self->pairing = g_value_get_boolean (value);
+@@ -308,6 +362,7 @@ bluetooth_settings_row_class_init (BluetoothSettingsRowClass *klass)
+ 	gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/bluetooth/bluetooth-settings-row.ui");
+ 	gtk_widget_class_bind_template_child (widget_class, BluetoothSettingsRow, spinner);
+ 	gtk_widget_class_bind_template_child (widget_class, BluetoothSettingsRow, status);
++	gtk_widget_class_bind_template_child (widget_class, BluetoothSettingsRow, tag);
+ }
+ 
+ static gboolean
+diff --git a/lib/bluetooth-settings-row.ui b/lib/bluetooth-settings-row.ui
+index 75682de..8d570a9 100644
+--- a/lib/bluetooth-settings-row.ui
++++ b/lib/bluetooth-settings-row.ui
+@@ -2,6 +2,14 @@
+ <interface>
+   <template class="BluetoothSettingsRow" parent="AdwActionRow">
+     <property name="activatable">True</property>
++    <child type="prefix">
++      <object class="GtkLabel" id="tag">
++        <property name="visible">False</property>
++        <property name="valign">center</property>
++        <property name="ellipsize">end</property>
++        <property name="max-width-chars">16</property>
++      </object>
++    </child>
+     <child type="suffix">
+       <object class="AdwSpinner" id="spinner"/>
+     </child>
+diff --git a/lib/bluetooth-settings-widget.c b/lib/bluetooth-settings-widget.c
+index 3326ff1..cd27eae 100644
+--- a/lib/bluetooth-settings-widget.c
++++ b/lib/bluetooth-settings-widget.c
+@@ -37,6 +37,7 @@
+ #include "bluetooth-settings-row.h"
+ #include "bluetooth-settings-obexpush.h"
+ #include "bluetooth-pairing-dialog.h"
++#include "bluetooth-tags.h"
+ #include "pin.h"
+ 
+ struct _BluetoothSettingsWidget {
+@@ -57,6 +58,7 @@ struct _BluetoothSettingsWidget {
+ 	char                *selected_bdaddr;
+ 	char                *selected_name;
+ 	char                *selected_object_path;
++	gboolean             updating_tag;
+ 
+ 	/* Device section */
+         GtkWidget           *page;
+@@ -1169,6 +1171,37 @@ update_properties (BluetoothSettingsWidget *self,
+ 
+ 	g_free (self->selected_bdaddr);
+ 	self->selected_bdaddr = bdaddr;
++
++	/* Tag */
++	{
++		g_autofree char *tag_text = NULL;
++		gboolean tag_enabled;
++		GdkRGBA tag_color;
++
++		bluetooth_tags_lookup (bluetooth_tags_get_default (), bdaddr,
++				       &tag_enabled, &tag_text, &tag_color);
++		self->updating_tag = TRUE;
++		adw_switch_row_set_active (ADW_SWITCH_ROW (WID ("tag_enabled_row")), tag_enabled);
++		gtk_editable_set_text (GTK_EDITABLE (WID ("tag_text_row")), tag_text ? tag_text : "");
++		gtk_color_dialog_button_set_rgba (GTK_COLOR_DIALOG_BUTTON (WID ("tag_color_button")), &tag_color);
++		self->updating_tag = FALSE;
++	}
++}
++
++static void
++tag_widget_changed_cb (BluetoothSettingsWidget *self)
++{
++	const GdkRGBA *color;
++
++	if (self->updating_tag || self->selected_bdaddr == NULL)
++		return;
++
++	color = gtk_color_dialog_button_get_rgba (GTK_COLOR_DIALOG_BUTTON (WID ("tag_color_button")));
++	bluetooth_tags_set (bluetooth_tags_get_default (),
++			    self->selected_bdaddr,
++			    adw_switch_row_get_active (ADW_SWITCH_ROW (WID ("tag_enabled_row"))),
++			    gtk_editable_get_text (GTK_EDITABLE (WID ("tag_text_row"))),
++			    color);
+ }
+ 
+ static void
+@@ -1601,6 +1634,12 @@ setup_properties_dialog (BluetoothSettingsWidget *self)
+ 			  G_CALLBACK (send_callback), self);
+ 	g_signal_connect (G_OBJECT (WID ("switch_connection")), "state-set",
+ 			  G_CALLBACK (switch_connected_state_set), self);
++	g_signal_connect_swapped (WID ("tag_enabled_row"), "notify::active",
++				  G_CALLBACK (tag_widget_changed_cb), self);
++	g_signal_connect_swapped (WID ("tag_text_row"), "changed",
++				  G_CALLBACK (tag_widget_changed_cb), self);
++	g_signal_connect_swapped (WID ("tag_color_button"), "notify::rgba",
++				  G_CALLBACK (tag_widget_changed_cb), self);
+ }
+ 
+ static void
+diff --git a/lib/bluetooth-tags.c b/lib/bluetooth-tags.c
+new file mode 100644
+index 0000000..bbeab39
+--- /dev/null
++++ b/lib/bluetooth-tags.c
+@@ -0,0 +1,159 @@
++/*
++ * Optional user-defined tags (colored text badges) for Bluetooth devices.
++ * Licensed under the GNU LGPL, version 2.1 or later.
++ */
++
++#include "config.h"
++
++#include <math.h>
++
++#include "bluetooth-tags.h"
++
++struct _BluetoothTags {
++	GObject parent_instance;
++
++	GKeyFile *keyfile;
++	char *path;
++};
++
++G_DEFINE_TYPE (BluetoothTags, bluetooth_tags, G_TYPE_OBJECT)
++
++enum {
++	CHANGED,
++	LAST_SIGNAL
++};
++
++static guint signals[LAST_SIGNAL] = { 0 };
++
++static void
++bluetooth_tags_finalize (GObject *object)
++{
++	BluetoothTags *self = BLUETOOTH_TAGS (object);
++
++	g_clear_pointer (&self->keyfile, g_key_file_unref);
++	g_clear_pointer (&self->path, g_free);
++
++	G_OBJECT_CLASS (bluetooth_tags_parent_class)->finalize (object);
++}
++
++static void
++bluetooth_tags_class_init (BluetoothTagsClass *klass)
++{
++	GObjectClass *object_class = G_OBJECT_CLASS (klass);
++
++	object_class->finalize = bluetooth_tags_finalize;
++
++	signals[CHANGED] = g_signal_new ("changed",
++					 G_TYPE_FROM_CLASS (klass),
++					 G_SIGNAL_RUN_LAST,
++					 0, NULL, NULL, NULL,
++					 G_TYPE_NONE, 1, G_TYPE_STRING);
++}
++
++static void
++bluetooth_tags_init (BluetoothTags *self)
++{
++	g_autoptr(GError) error = NULL;
++
++	self->keyfile = g_key_file_new ();
++	self->path = g_build_filename (g_get_user_config_dir (),
++				       "gnome-bluetooth", "tags.ini", NULL);
++
++	if (!g_key_file_load_from_file (self->keyfile, self->path,
++					G_KEY_FILE_NONE, &error) &&
++	    !g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
++		g_warning ("Failed to load Bluetooth tags: %s", error->message);
++}
++
++BluetoothTags *
++bluetooth_tags_get_default (void)
++{
++	static BluetoothTags *tags = NULL;
++
++	if (tags == NULL) {
++		tags = g_object_new (BLUETOOTH_TYPE_TAGS, NULL);
++		g_object_add_weak_pointer (G_OBJECT (tags), (gpointer *) &tags);
++	}
++	return tags;
++}
++
++gboolean
++bluetooth_tags_lookup (BluetoothTags *self,
++		       const char    *bdaddr,
++		       gboolean      *enabled,
++		       char         **text,
++		       GdkRGBA       *color)
++{
++	g_autofree char *color_str = NULL;
++
++	g_return_val_if_fail (BLUETOOTH_IS_TAGS (self), FALSE);
++
++	if (enabled)
++		*enabled = FALSE;
++	if (text)
++		*text = NULL;
++	if (color)
++		gdk_rgba_parse (color, "#3584e4");
++
++	if (bdaddr == NULL || !g_key_file_has_group (self->keyfile, bdaddr))
++		return FALSE;
++
++	if (enabled)
++		*enabled = g_key_file_get_boolean (self->keyfile, bdaddr, "enabled", NULL);
++	if (text)
++		*text = g_key_file_get_string (self->keyfile, bdaddr, "text", NULL);
++	color_str = g_key_file_get_string (self->keyfile, bdaddr, "color", NULL);
++	if (color && color_str)
++		gdk_rgba_parse (color, color_str);
++
++	return TRUE;
++}
++
++void
++bluetooth_tags_set (BluetoothTags *self,
++		    const char    *bdaddr,
++		    gboolean       enabled,
++		    const char    *text,
++		    const GdkRGBA *color)
++{
++	g_autofree char *color_str = NULL;
++	g_autofree char *data = NULL;
++	g_autofree char *dir = NULL;
++	g_autoptr(GError) error = NULL;
++
++	g_return_if_fail (BLUETOOTH_IS_TAGS (self));
++	g_return_if_fail (bdaddr != NULL);
++
++	color_str = color ? gdk_rgba_to_string (color) : g_strdup ("rgb(53,132,228)");
++
++	g_key_file_set_boolean (self->keyfile, bdaddr, "enabled", enabled);
++	g_key_file_set_string (self->keyfile, bdaddr, "text", text ? text : "");
++	g_key_file_set_string (self->keyfile, bdaddr, "color", color_str);
++
++	dir = g_path_get_dirname (self->path);
++	g_mkdir_with_parents (dir, 0700);
++	data = g_key_file_to_data (self->keyfile, NULL, NULL);
++	if (!g_file_set_contents (self->path, data, -1, &error))
++		g_warning ("Failed to save Bluetooth tags: %s", error->message);
++
++	g_signal_emit (self, signals[CHANGED], 0, bdaddr);
++}
++
++void
++bluetooth_tags_get_foreground (const GdkRGBA *background,
++			       GdkRGBA       *foreground)
++{
++	double c[3] = { background->red, background->green, background->blue };
++	double lum;
++	guint i;
++
++	for (i = 0; i < 3; i++)
++		c[i] = c[i] <= 0.03928 ? c[i] / 12.92 : pow ((c[i] + 0.055) / 1.055, 2.4);
++	lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
++
++	/* Pick whichever of black/white gives the higher contrast ratio */
++	if ((lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05))
++		gdk_rgba_parse (foreground, "#000000");
++	else
++		gdk_rgba_parse (foreground, "#ffffff");
++}
+diff --git a/lib/bluetooth-tags.h b/lib/bluetooth-tags.h
+new file mode 100644
+index 0000000..b0cd97f
+--- /dev/null
++++ b/lib/bluetooth-tags.h
+@@ -0,0 +1,30 @@
++/*
++ * Optional user-defined tags (colored text badges) for Bluetooth devices.
++ * Licensed under the GNU LGPL, version 2.1 or later.
++ */
++
++#pragma once
++
++#include <gtk/gtk.h>
++
++#define BLUETOOTH_TYPE_TAGS (bluetooth_tags_get_type())
++G_DECLARE_FINAL_TYPE (BluetoothTags, bluetooth_tags, BLUETOOTH, TAGS, GObject)
++
++/* "changed" signal: (BluetoothTags *tags, const char *bdaddr) */
++
++BluetoothTags *bluetooth_tags_get_default (void);
++
++gboolean       bluetooth_tags_lookup      (BluetoothTags *self,
++                                           const char    *bdaddr,
++                                           gboolean      *enabled,
++                                           char         **text,
++                                           GdkRGBA       *color);
++void           bluetooth_tags_set         (BluetoothTags *self,
++                                           const char    *bdaddr,
++                                           gboolean       enabled,
++                                           const char    *text,
++                                           const GdkRGBA *color);
++
++/* Chooses black or white for legible text over @background */
++void           bluetooth_tags_get_foreground (const GdkRGBA *background,
++                                              GdkRGBA       *foreground);
+diff --git a/lib/meson.build b/lib/meson.build
+index bd37580..050b2f3 100644
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -29,6 +29,7 @@ ui_sources = sources + files(
+   'bluetooth-settings-obexpush.c',
+   'bluetooth-settings-row.c',
+   'bluetooth-settings-widget.c',
++  'bluetooth-tags.c',
+ )
+ 
+ resource_data = files(
+diff --git a/lib/settings.ui b/lib/settings.ui
+index 16d33ec..e4a62a0 100644
+--- a/lib/settings.ui
++++ b/lib/settings.ui
+@@ -94,6 +94,40 @@
+                 </child>
+               </object>
+             </child>
++            <child>
++              <object class="AdwPreferencesGroup">
++                <child>
++                  <object class="AdwSwitchRow" id="tag_enabled_row">
++                    <property name="title" translatable="yes">Show _Tag</property>
++                    <property name="use-underline">True</property>
++                  </object>
++                </child>
++                <child>
++                  <object class="AdwEntryRow" id="tag_text_row">
++                    <property name="title" translatable="yes">Tag Text</property>
++                    <property name="visible" bind-source="tag_enabled_row" bind-property="active" bind-flags="sync-create"/>
++                    <property name="max-length">24</property>
++                  </object>
++                </child>
++                <child>
++                  <object class="AdwActionRow" id="tag_color_row">
++                    <property name="title" translatable="yes">Tag Color</property>
++                    <property name="visible" bind-source="tag_enabled_row" bind-property="active" bind-flags="sync-create"/>
++                    <property name="activatable-widget">tag_color_button</property>
++                    <child>
++                      <object class="GtkColorDialogButton" id="tag_color_button">
++                        <property name="valign">center</property>
++                        <property name="dialog">
++                          <object class="GtkColorDialog">
++                            <property name="with-alpha">False</property>
++                          </object>
++                        </property>
++                      </object>
++                    </child>
++                  </object>
++                </child>
++              </object>
++            </child>
+             <child>
+               <object class="AdwPreferencesGroup">
+                 <property name="separate-rows">True</property>
+-- 
+2.56.1
+

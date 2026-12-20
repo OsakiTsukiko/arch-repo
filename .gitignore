@@ -1,0 +1,5 @@
+pkgbuilds/*/src/
+pkgbuilds/*/pkg/
+pkgbuilds/*/gnome-bluetooth/
+pkgbuilds/*/*.pkg.tar.*
+pkgbuilds/*/*.log
